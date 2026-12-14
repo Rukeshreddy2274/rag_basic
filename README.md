@@ -59,10 +59,15 @@ rag_basic/
 │   ├── docs/                  # Knowledge base: every *.md file here is indexed
 │   │   └── handbook.md
 │   └── rag_basic/
+│       ├── __init__.py        # Exposes main() for the `rag-basic` command
 │       └── rag.py             # The whole RAG pipeline (indexing + query + CLI loop)
+├── tests/
+│   └── test_rag.py            # pytest suite, Ollama HTTP calls mocked (no network)
 ├── documentation/
 │   └── RAG_GUIDE.md           # In-depth guide with 10 interview Q&As
-├── pyproject.toml             # Project metadata and dependencies (numpy, requests)
+├── .github/workflows/ci.yml   # CI: ruff lint + format check + pytest on every push/PR
+├── .pre-commit-config.yaml    # Same checks locally before each commit
+├── pyproject.toml             # Project metadata, deps (numpy, requests), dev deps, ruff/pytest config
 ├── uv.lock                    # Exact pinned versions for reproducible installs
 ├── .python-version            # 3.12
 └── README.md
@@ -79,7 +84,7 @@ flowchart LR
     subgraph Indexing["Phase 1 - Indexing (once at startup)"]
         A["Markdown docs<br/>src/docs/*.md"] --> B["Chunking<br/>split on blank lines<br/>load_chunks()"]
         B --> C["Embedding model<br/>nomic-embed-text<br/>embed()"]
-        C --> D[("Vector store<br/>numpy array<br/>chunks_vectors")]
+        C --> D[("Vector store<br/>Index: chunks + unit vectors<br/>build_index()")]
     end
 
     subgraph Query["Phase 2 - Query (per question)"]
@@ -96,7 +101,7 @@ ASCII version, for places where Mermaid doesn't render:
 
 ```text
 PHASE 1: INDEXING (once)
- src/docs/*.md ──► load_chunks() ──► embed() ──► chunks_vectors (numpy N x D)
+ src/docs/*.md ──► load_chunks() ──► build_index(): embed() + normalize() ──► Index (numpy N x D)
    documents        split on "\n\n"   Ollama /api/embed      in-memory vector store
                                                                    │
 PHASE 2: QUERY (each question)                                     │
@@ -122,11 +127,11 @@ What happens when you run `uv run src\rag_basic\rag.py`:
 |---|---|---|---|
 | 1 | Validate input | `main()` | Checks that `src/docs/` exists and has Markdown content. Otherwise it exits with a clear message. |
 | 2 | Load and chunk | `load_chunks()` | Reads every `*.md` file and splits it into paragraphs on blank lines, which gives 28 chunks for `handbook.md`. |
-| 3 | Embed chunks | `embed()` | Sends all chunks to Ollama `/api/embed` in **one** batched request and gets back an `N x D` numpy array. |
-| 4 | Store vectors | `main()` | Keeps the array in memory as `chunks_vectors`. This array is the vector store. |
+| 3 | Embed chunks | `build_index()` → `embed()` | Sends all chunks to Ollama `/api/embed` in **one** batched request and gets back an `N x D` numpy array. |
+| 4 | Store vectors | `build_index()` | Normalizes each row to length 1 once and keeps it with the chunk texts in an `Index`. This is the vector store. |
 | 5 | Read question | `main()` | An input loop reads a question and stops on `exit` / `quit` / Ctrl+C. |
 | 6 | Embed question | `retrieve()` → `embed()` | Turns the question into a vector in the same space as the chunks. |
-| 7 | Similarity search | `retrieve()` | Normalizes every vector to length 1, so a dot product equals cosine similarity, and scores all chunks in one matrix multiply. |
+| 7 | Similarity search | `retrieve()` | Normalizes the question vector, so a dot product with the unit chunk vectors equals cosine similarity, and scores all chunks in one matrix multiply. |
 | 8 | Top-k | `retrieve()` | `np.argsort` sorts the scores, and the 3 best chunks are returned with their scores. |
 | 9 | Build prompt | `build_prompt()` | Joins the retrieved chunks with `---` separators and wraps them with the grounding instruction and the question. |
 | 10 | Generate | `ask_llm()` | Sends the prompt to Ollama `/api/chat` (non-streaming) and reads `["message"]["content"]`. |
@@ -160,34 +165,38 @@ TOP_K = 3
 - **Key line:** `[p.strip() for p in text.split("\n\n") if p.strip()]`
 - **Why it matters:** retrieval returns chunks, not whole files. Chunk size decides how precise the context is: too big adds noise, and too small loses meaning.
 
-### 6.4 `retrieve(query, k=TOP_K)` — semantic search
-- **Input:** a question string. **Output:** a list of `(chunk, score)` tuples, best first.
+### 6.4 `build_index(chunks)` and `Index` — the vector store
+- **Input:** the chunk texts. **Output:** an `Index` dataclass holding `chunks` and `vectors` (row `i` is the unit-length embedding of `chunks[i]`).
+- **Key line:** `Index(chunks=chunks, vectors=normalize(embed(chunks)))`
+- **Why it matters:** normalizing once at index time means each query costs one matrix multiply. Passing the `Index` explicitly (instead of module globals) keeps the functions pure and easy to test.
+
+### 6.5 `retrieve(index, query, k=TOP_K)` — semantic search
+- **Input:** an `Index` and a question string. **Output:** a list of `(chunk, score)` tuples, best first.
 - **Key lines:**
   ```python
-  q = q / np.linalg.norm(q)
-  docs = chunks_vectors / np.linalg.norm(chunks_vectors, axis=1, keepdims=True)
-  scores = docs @ q                      # cosine similarity for all chunks at once
+  q = normalize(embed([query])[0])
+  scores = index.vectors @ q  # cosine similarity for all chunks at once
   top = np.argsort(scores)[::-1][:k]
   ```
 - **Why it matters:** this is the "R" in RAG. It finds chunks by **meaning** rather than by exact keywords.
 
-### 6.5 `build_prompt(question, hits)` — augmentation
+### 6.6 `build_prompt(question, hits)` — augmentation
 - **Input:** the question and the retrieved hits. **Output:** one prompt string.
 - **Key instruction:** *"Answer only from the context below. If the answer is not in the context, say you don't know."*
 - **Why it matters:** this is the "A" in RAG. Telling the model to stay inside the context and giving it a way out ("I don't know") is the main defence against hallucination.
 
-### 6.6 `ask_llm(prompt)` — generation
+### 6.7 `ask_llm(prompt)` — generation
 - **Input:** a prompt string. **Output:** the model's reply text.
 - **Key line:** `response.json()["message"]["content"]`. Ollama's native `/api/chat` doesn't use the OpenAI-style `choices` field.
 - **Why it matters:** this is the "G" in RAG.
 
-### 6.7 `answer(question)` — the pipeline
-- **Input:** a question. **Output:** `(reply, hits)`.
+### 6.8 `answer(index, question)` — the pipeline
+- **Input:** an `Index` and a question. **Output:** `(reply, hits)`.
 - **Key line:** `return ask_llm(build_prompt(question, hits)), hits`
 - **Why it matters:** retrieve → augment → generate in one call. The hits are returned too, so the answer can be **traced back to its sources**.
 
-### 6.8 `main()` — entry point and CLI
-- Validates the docs folder, builds the index, and runs the question loop.
+### 6.9 `main(docs_dir=DOCS_DIR)` — entry point and CLI
+- Validates the docs folder, builds the index, and runs the question loop. `docs_dir` can be overridden (the tests use a temporary folder).
 - **Error handling:**
   - missing or empty docs folder → clear message and exit
   - Ollama not running (`ConnectionError`) → "cannot reach Ollama… try `ollama serve`"
@@ -217,12 +226,21 @@ ollama pull qwen3.5:latest
 uv sync
 
 # 4. Run
-uv run src\rag_basic\rag.py
+uv run src\rag_basic\rag.py      # or: uv run rag-basic
 ```
 
 On macOS/Linux, use `src/rag_basic/rag.py`.
 
 > **Corporate network / TLS errors?** If `uv` fails with a certificate error, add `--system-certs` (for example `uv sync --system-certs`) or set `UV_SYSTEM_CERTS=true` once.
+
+### Development checks
+Tests mock every Ollama call, so they run without Ollama or a network. CI runs the same three commands on every push and pull request.
+```powershell
+uv run pytest -q                # tests
+uv run ruff check .             # lint
+uv run ruff format --check .    # formatting
+uv run pre-commit install       # optional: run these checks before every commit
+```
 
 ### Use your own documents
 Put any `*.md` files in `src/docs/` and restart the app. The index is rebuilt on every start.

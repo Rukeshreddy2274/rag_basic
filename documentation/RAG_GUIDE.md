@@ -31,7 +31,7 @@ flowchart LR
     subgraph Indexing["Phase 1 — Indexing (once, in main)"]
         A[Docs<br/>src/docs/*.md] --> B[Chunking<br/>load_chunks: split on blank lines]
         B --> C[Embedding model<br/>embed → nomic-embed-text:v1.5]
-        C --> D[(Vector store<br/>chunks_vectors: numpy array N×768)]
+        C --> D[(Vector store<br/>build_index → Index: unit vectors N×768)]
     end
 
     subgraph Query["Phase 2 — Query (per question)"]
@@ -50,8 +50,8 @@ flowchart LR
 PHASE 1 — INDEXING (once at startup)
 ┌──────────────┐   ┌───────────────────┐   ┌──────────────────────┐   ┌──────────────────────────┐
 │ Docs         │──▶│ Chunking          │──▶│ Embedding model      │──▶│ Vector store             │
-│ src/docs/*.md│   │ load_chunks()     │   │ embed()              │   │ chunks_vectors (N x 768) │
-└──────────────┘   │ split on "\n\n"   │   │ nomic-embed-text     │   │ numpy array in memory    │
+│ src/docs/*.md│   │ load_chunks()     │   │ embed()              │   │ Index.vectors (N x 768)  │
+└──────────────┘   │ split on "\n\n"   │   │ nomic-embed-text     │   │ build_index(), unit rows │
                    └───────────────────┘   └──────────────────────┘   └────────────┬─────────────┘
                                                                                    │
 PHASE 2 — QUERY (every question)                                                   ▼
@@ -86,10 +86,13 @@ The video's description confirms it runs everything locally with open models and
   CHAT_MODEL = "qwen3.5:latest"
   DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
   TOP_K = 3
-  chunks = []
-  chunks_vectors = None
+
+  @dataclass
+  class Index:
+      chunks: list[str]
+      vectors: np.ndarray
   ```
-- **Why it matters:** `DOCS_DIR` is resolved relative to the script file, not the current directory, so the program finds `src/docs` no matter where you launch it from. `chunks` and `chunks_vectors` are the in-memory "vector store": row `i` of `chunks_vectors` is the embedding of `chunks[i]`.
+- **Why it matters:** `DOCS_DIR` is resolved relative to the script file, not the current directory, so the program finds `src/docs` no matter where you launch it from. `Index` is the in-memory "vector store": row `i` of `index.vectors` is the unit-length embedding of `index.chunks[i]`. It is passed explicitly to `retrieve()` and `answer()` instead of living in module globals, which keeps the functions easy to test.
 
 ### 3.2 `embed(texts)`
 
@@ -114,19 +117,21 @@ The video's description confirms it runs everything locally with open models and
   ```
 - **Why it matters:** the chunk is the unit of retrieval. Too big → irrelevant text dilutes the prompt; too small → context is lost. Splitting on blank lines is the simplest paragraph-level strategy (see the limitation in §6).
 
-### 3.4 `retrieve(query, k=TOP_K)`
+### 3.4 `retrieve(index, query, k=TOP_K)`
 
 - **Purpose:** find the `k` chunks most similar to the question.
-- **Input:** question string, `k` (default 3). **Output:** list of `(chunk_text, score)` tuples, best first.
+- **Input:** an `Index`, question string, `k` (default 3). **Output:** list of `(chunk_text, score)` tuples, best first.
 - **Key lines:**
   ```python
-  q = embed([query])[0]
-  q = q / np.linalg.norm(q)
-  docs = chunks_vectors / np.linalg.norm(chunks_vectors, axis=1, keepdims=True)
-  scores = docs @ q                      # cosine similarity
+  # build_index(): normalise every chunk vector once, at indexing time
+  return Index(chunks=chunks, vectors=normalize(embed(chunks)))
+
+  # retrieve(): per question
+  q = normalize(embed([query])[0])
+  scores = index.vectors @ q  # cosine similarity
   top = np.argsort(scores)[::-1][:k]
   ```
-- **Why it matters:** this *is* the "R" in RAG. After normalising every vector to length 1, a single matrix-vector product `docs @ q` gives the cosine similarity against all chunks at once — a brute-force vector search in one line.
+- **Why it matters:** this *is* the "R" in RAG. With every vector at length 1, a single matrix-vector product `index.vectors @ q` gives the cosine similarity against all chunks at once — a brute-force vector search in one line. Normalising the chunks once in `build_index()` avoids repeating that work for every question.
 
 ### 3.5 Prompt building — `build_prompt(question, hits)`
 
@@ -134,7 +139,8 @@ The video's description confirms it runs everything locally with open models and
 - **Input:** question, list of `(chunk, score)`. **Output:** prompt string.
 - **Key lines:**
   ```python
-  "Answer only from the context below. "
+  "Answer only from the context below."
+
   "If the answer is not in the context, say you don't know.\n\n"
   f"Context:\n{context}\n\nQuestion: {question}\nAnswer:"
   ```
@@ -146,33 +152,32 @@ The video's description confirms it runs everything locally with open models and
 - **Input:** prompt string. **Output:** reply string.
 - **Key lines:**
   ```python
-  json={"model": CHAT_MODEL, "stream": False,
-        "messages": [{"role": "user", "content": prompt}]}
+  json = {"model": CHAT_MODEL, "stream": False, "messages": [{"role": "user", "content": prompt}]}
   return response.json()["message"]["content"]
   ```
 - **Why it matters:** the "G" in RAG. `stream: False` returns one JSON object. Note Ollama's native `/api/chat` returns `["message"]["content"]` — **not** the OpenAI-style `["choices"][0]...` shape.
 
-### 3.7 `answer(question)`
+### 3.7 `answer(index, question)`
 
 - **Purpose:** the full query pipeline in one call.
-- **Input:** question. **Output:** `(reply, hits)` — the answer plus the sources used.
+- **Input:** an `Index` and a question. **Output:** `(reply, hits)` — the answer plus the sources used.
 - **Key lines:**
   ```python
-  hits = retrieve(question)
+  hits = retrieve(index, question)
   return ask_llm(build_prompt(question, hits)), hits
   ```
 - **Why it matters:** returning `hits` alongside the reply lets the UI show *which* chunks were used, so answers are auditable.
 
-### 3.8 `main()`
+### 3.8 `main(docs_dir=DOCS_DIR)`
 
 - **Purpose:** run indexing, then an interactive question loop.
-- **Input:** user input from the terminal. **Output:** printed answers, sources with scores; exit code 1 on errors.
+- **Input:** the docs folder (defaults to `DOCS_DIR`; tests pass a temporary folder) and user input from the terminal. **Output:** printed answers, sources with scores; exit code 1 on errors.
 - **Key lines:**
   ```python
-  if not DOCS_DIR.is_dir(): sys.exit(...)
-  chunks = load_chunks(DOCS_DIR)
+  if not docs_dir.is_dir(): sys.exit(...)
+  chunks = load_chunks(docs_dir)
   if not chunks: sys.exit(...)
-  chunks_vectors = embed(chunks)                 # indexing phase
+  index = build_index(chunks)                    # indexing phase
   ...
   if question.lower() in ("exit", "quit"): break
   except requests.ConnectionError: sys.exit(f"Error: cannot reach Ollama at {OLLAMA}...")
@@ -195,12 +200,12 @@ Built **only from the video's published chapter timestamps** (the transcript was
 | 03:01 | TripleTen (sponsor) | — |
 | 04:48 | Step 0 – Models | `OLLAMA`, `EMBED_MODEL`, `CHAT_MODEL` constants |
 | 13:14 | Step 1 – Chunking | `load_chunks()` |
-| 16:25 | Step 2 – Embedding | `embed()`, `chunks_vectors = embed(chunks)` in `main()` |
+| 16:25 | Step 2 – Embedding | `embed()`, `build_index()` |
 | 18:31 | Step 3 – Searching | `retrieve()` |
 | 21:47 | Step 4 – Calling the LLM | `build_prompt()`, `ask_llm()`, `answer()` |
 | 25:13 | Next Steps | §6 of this guide |
 
-Additions beyond the "under 50 lines" scope stated in the description: `main()` with an input loop, source printing and error handling (73 non-blank lines total).
+Additions beyond the "under 50 lines" scope stated in the description: `main()` with an input loop, source printing and error handling, plus type hints and an `Index` dataclass so the pipeline is testable (see `tests/test_rag.py`).
 
 ---
 
